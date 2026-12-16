@@ -1,2 +1,0 @@
-description = "Transcribe one audio file (FILE [--json])"
-run = "run.sh"

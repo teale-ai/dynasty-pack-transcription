@@ -1,0 +1,2 @@
+description = "Transcribe one audio note with Teale (ABSOLUTE_FILE [--json])"
+run = "run.sh"

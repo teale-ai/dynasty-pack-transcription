@@ -25,11 +25,11 @@ HOST = "voice.teale.com"
 PORT = 443
 ENDPOINT = "/v1/audio/transcriptions"
 CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
-MAX_FILE = 16 * 1024 * 1024
+MAX_FILE = 64 * 1024 * 1024
 CHUNK = 64 * 1024
-MAX_REPLY = 64 * 1024
-MAX_TEXT = 16 * 1024
-DEADLINE = 120
+MAX_REPLY = 4 * 1024 * 1024
+MAX_TEXT = 1024 * 1024
+DEADLINE = 1800
 NO_SPEECH, UNAVAILABLE, DECLINED_COST, INVALID = 2, 3, 4, 5
 MESSAGES = {UNAVAILABLE: "unavailable", DECLINED_COST: "declined cost", INVALID: "invalid request"}
 
@@ -104,6 +104,7 @@ def credential():
 @contextmanager
 def gateway():
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_verify_locations(cafile=CA_FILE)
     addresses = socket.getaddrinfo(HOST, PORT, type=socket.SOCK_STREAM,
                                    proto=socket.IPPROTO_TCP)
@@ -128,7 +129,7 @@ def audio_file(path):
         if not parts[-1]:
             raise Failure(INVALID)
         flags = os.O_PATH | os.O_NOFOLLOW
-        directory = os.open("/" if path.startswith("/") else ".", flags | os.O_DIRECTORY)
+        directory = os.open("/", flags | os.O_DIRECTORY)
         for part in filter(None, parts[:-1]):
             child = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
             os.close(directory)
@@ -177,7 +178,7 @@ def media_type(head, stream):
         if len(frame) != 4:
             frame = os.pread(stream.fileno(), 4, offset)
     if (len(frame) == 4 and frame[0] == 255 and frame[1] & 0xe0 == 0xe0
-            and frame[1] & 0x18 != 0x08 and frame[1] & 6 and frame[2] >> 4 != 15
+            and frame[1] & 0x18 != 0x08 and frame[1] & 6 == 2 and frame[2] >> 4 != 15
             and frame[2] & 0x0c != 0x0c):
         return "audio/mpeg"
     raise Failure(INVALID)
@@ -222,6 +223,22 @@ def invalid_constant(_):
     raise Failure(UNAVAILABLE)
 
 
+def transcript(value):
+    if not isinstance(value, str) or len(value) > MAX_TEXT or len(value.encode("utf-8")) > MAX_TEXT:
+        raise Failure(UNAVAILABLE)
+    value = value.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    if not value.strip():
+        raise Failure(UNAVAILABLE)
+    for index, char in enumerate(value):
+        if char in ("\u200c", "\u200d") and 0 < index < len(value) - 1:
+            if all(unicodedata.category(neighbor)[0] in "LMN"
+                   for neighbor in (value[index - 1], value[index + 1])):
+                continue
+        if unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp"):
+            raise Failure(UNAVAILABLE)
+    return value
+
+
 def read_reply(response):
     if 300 <= response.status < 400:
         raise Failure(UNAVAILABLE)
@@ -234,13 +251,23 @@ def read_reply(response):
     transfer = response.getheader("Transfer-Encoding")
     if transfer is not None and (transfer.lower() != "chunked" or length is not None):
         raise Failure(UNAVAILABLE)
-    if length is not None and (not re.fullmatch(r"[0-9]{1,10}", length) or int(length) > MAX_REPLY):
-        raise Failure(UNAVAILABLE)
-    data = bytearray(MAX_REPLY + 1)
-    count = response.readinto(data)
-    if count > MAX_REPLY or (length is not None and count != int(length)):
-        raise Failure(UNAVAILABLE)
-    record = json.loads(data[:count].decode("utf-8"), parse_float=Decimal, parse_int=Decimal,
+    if length is not None:
+        if not re.fullmatch(r"[0-9]{1,10}", length) or int(length) > MAX_REPLY:
+            raise Failure(UNAVAILABLE)
+        data = response.read(int(length))
+        if len(data) != int(length):
+            raise Failure(UNAVAILABLE)
+    else:
+        data = bytearray()
+        block = memoryview(bytearray(CHUNK))
+        while True:
+            count = response.readinto(block[:MAX_REPLY + 1 - len(data)])
+            if not count:
+                break
+            if len(data) + count > MAX_REPLY:
+                raise Failure(UNAVAILABLE)
+            data.extend(block[:count])
+    record = json.loads(data.decode("utf-8"), parse_float=Decimal, parse_int=Decimal,
                         parse_constant=invalid_constant, object_pairs_hook=unique_object)
     if not isinstance(record, dict):
         raise Failure(UNAVAILABLE)
@@ -264,11 +291,10 @@ def read_reply(response):
     text, language = record["text"], record["language"]
     if record["status"] == "no_speech" and text == "" and language is None:
         return record
-    if (record["status"] != "ok" or not isinstance(text, str) or not text.strip()
-            or len(text) > MAX_TEXT or not isinstance(language, str) or len(language) > 63
-            or not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*", language)
-            or any(unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp") for char in text)):
+    if (record["status"] != "ok" or not isinstance(language, str) or len(language) > 63
+            or not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*", language)):
         raise Failure(UNAVAILABLE)
+    record["text"] = transcript(text)
     return record
 
 
@@ -278,6 +304,8 @@ def expired(*_):
 
 def main(args):
     if len(args) not in (2, 3) or args[0] != "transcribe" or (len(args) == 3 and args[2] != "--json"):
+        raise Failure(INVALID)
+    if not args[1].startswith("/") or ".." in args[1].split("/") or args[1].endswith("/"):
         raise Failure(INVALID)
     signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, DEADLINE)
