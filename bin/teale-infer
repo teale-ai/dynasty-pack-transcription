@@ -1,0 +1,315 @@
+#!/usr/bin/python3 -IS
+import sys
+
+USAGE = "usage: teale-infer transcribe FILE [--json]"
+if __name__ == "__main__" and sys.argv[1:] in (["--help"], ["-h"]):
+    print(USAGE)
+    sys.exit(0)
+
+import os
+
+os.environ.clear()
+
+import http.client
+import json
+import re
+import signal
+import socket
+import ssl
+import stat
+import unicodedata
+from contextlib import closing, contextmanager
+from decimal import Decimal, InvalidOperation
+
+HOST = "voice.teale.com"
+PORT = 443
+ENDPOINT = "/v1/audio/transcriptions"
+CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
+MAX_FILE = 16 * 1024 * 1024
+CHUNK = 64 * 1024
+MAX_REPLY = 64 * 1024
+MAX_TEXT = 16 * 1024
+DEADLINE = 120
+NO_SPEECH, UNAVAILABLE, DECLINED_COST, INVALID = 2, 3, 4, 5
+MESSAGES = {UNAVAILABLE: "unavailable", DECLINED_COST: "declined cost", INVALID: "invalid request"}
+
+
+class Failure(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+def check_parent(directory):
+    info = os.fstat(directory)
+    if info.st_uid != 0 or info.st_mode & 0o022:
+        raise Failure(INVALID)
+
+
+def check_credential(descriptor, user_id, group_id):
+    info = os.fstat(descriptor)
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o400
+            or info.st_uid != user_id or info.st_gid != group_id or info.st_nlink != 1
+            or info.st_size not in (43, 44)):
+        raise Failure(INVALID)
+    return info.st_size
+
+
+def local_agent_id(database):
+    identity = None
+    with open(database, "rb") as records:
+        for record in records:
+            if record.startswith(b"agent:"):
+                fields = record.split(b":", 3)
+                if identity is not None or len(fields) != 4 or not re.fullmatch(rb"[0-9]{1,10}", fields[2]):
+                    raise Failure(INVALID)
+                identity = int(fields[2])
+    if identity is None:
+        raise Failure(INVALID)
+    return identity
+
+
+def credential():
+    directory = descriptor = None
+    try:
+        user_id = local_agent_id("/etc/passwd")
+        group_id = local_agent_id("/etc/group")
+        if os.getuid() != user_id or os.geteuid() != user_id:
+            raise Failure(INVALID)
+        flags = os.O_PATH | os.O_NOFOLLOW
+        directory = os.open("/", flags | os.O_DIRECTORY)
+        check_parent(directory)
+        for name in ("etc", "boxboxbox"):
+            child = os.open(name, flags | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+            check_parent(directory)
+        descriptor = os.open("teale-audio-transcription.credential", flags, dir_fd=directory)
+        check_credential(descriptor, user_id, group_id)
+        with open(f"/proc/self/fd/{descriptor}", "rb", buffering=0) as source:
+            raw = source.read(45)
+            if len(raw) != check_credential(source.fileno(), user_id, group_id):
+                raise Failure(INVALID)
+    except OSError:
+        raise Failure(INVALID) from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if directory is not None:
+            os.close(directory)
+    if not re.fullmatch(rb"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]\n?", raw):
+        raise Failure(INVALID)
+    return raw[:43].decode("ascii")
+
+
+@contextmanager
+def gateway():
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cafile=CA_FILE)
+    addresses = socket.getaddrinfo(HOST, PORT, type=socket.SOCK_STREAM,
+                                   proto=socket.IPPROTO_TCP)
+    if not addresses:
+        raise Failure(UNAVAILABLE)
+    family, kind, protocol, _, address = addresses[0]
+    with socket.socket(family, kind, protocol) as direct:
+        direct.settimeout(DEADLINE)
+        direct.connect(address)
+        with context.wrap_socket(direct, server_hostname=HOST) as verified:
+            with closing(http.client.HTTPSConnection(HOST, PORT, timeout=DEADLINE, context=context)) as conn:
+                conn.auto_open = False
+                conn.sock = verified
+                yield conn
+
+
+@contextmanager
+def audio_file(path):
+    directory = descriptor = None
+    try:
+        parts = path.split("/")
+        if not parts[-1]:
+            raise Failure(INVALID)
+        flags = os.O_PATH | os.O_NOFOLLOW
+        directory = os.open("/" if path.startswith("/") else ".", flags | os.O_DIRECTORY)
+        for part in filter(None, parts[:-1]):
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        descriptor = os.open(parts[-1], flags, dir_fd=directory)
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= MAX_FILE:
+            raise Failure(INVALID)
+        stream = open(f"/proc/self/fd/{descriptor}", "rb")
+    except (OSError, ValueError):
+        raise Failure(INVALID) from None
+    finally:
+        if directory is not None:
+            os.close(directory)
+        if descriptor is not None:
+            os.close(descriptor)
+    with stream:
+        yield stream, info.st_size
+
+
+def media_type(head, stream):
+    if head[:4] in (b"RIFF", b"RF64", b"RIFX") and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head.startswith(b"OggS\x00") and len(head) >= 28:
+        packet = 27 + head[26]
+        if head.startswith((b"OpusHead", b"\x01vorbis", b"\x7fFLAC", b"Speex   "), packet):
+            return "audio/ogg"
+    if head.startswith(b"\x1aE\xdf\xa3") and b"\x42\x82\x84webm" in head[:4096]:
+        return "audio/webm"
+    if len(head) >= 16 and head[4:8] == b"ftyp":
+        box_end = min(int.from_bytes(head[:4], "big"), len(head))
+        if box_end >= 16:
+            brands = head[8:12] + head[16:box_end]
+            if any(re.fullmatch(b"M4[AB] |isom|iso[2-9]|mp4[12]|dash", brands[offset:offset + 4])
+                   for offset in range(0, len(brands), 4)):
+                return "audio/mp4"
+    frame = head[:4]
+    if head.startswith(b"ID3") and len(head) >= 10:
+        if head[3] not in (2, 3, 4) or any(value >= 128 for value in head[6:10]):
+            raise Failure(INVALID)
+        tag = 0
+        for value in head[6:10]:
+            tag = (tag << 7) | value
+        offset = 10 + tag + (10 if head[3] == 4 and head[5] & 0x10 else 0)
+        frame = head[offset:offset + 4]
+        if len(frame) != 4:
+            frame = os.pread(stream.fileno(), 4, offset)
+    if (len(frame) == 4 and frame[0] == 255 and frame[1] & 0xe0 == 0xe0
+            and frame[1] & 0x18 != 0x08 and frame[1] & 6 and frame[2] >> 4 != 15
+            and frame[2] & 0x0c != 0x0c):
+        return "audio/mpeg"
+    raise Failure(INVALID)
+
+
+def read_file(stream, count):
+    try:
+        return stream.read(count)
+    except OSError:
+        raise Failure(INVALID) from None
+
+
+def upload(conn, stream, size, token, block, content_type):
+    conn.putrequest("POST", ENDPOINT, skip_accept_encoding=True)
+    conn.putheader("Authorization", "Bearer " + token)
+    conn.putheader("Teale-Max-Cost", "0")
+    conn.putheader("Content-Type", content_type)
+    conn.putheader("Content-Length", str(size))
+    conn.putheader("Accept", "application/json")
+    conn.putheader("Connection", "close")
+    conn.endheaders()
+    remaining = size
+    while remaining:
+        if not block:
+            raise Failure(INVALID)
+        remaining -= len(block)
+        if not remaining and os.fstat(stream.fileno()).st_size != size:
+            raise Failure(INVALID)
+        conn.send(block)
+        if remaining:
+            block = read_file(stream, min(remaining, CHUNK))
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise Failure(UNAVAILABLE)
+    return result
+
+
+def invalid_constant(_):
+    raise Failure(UNAVAILABLE)
+
+
+def read_reply(response):
+    if 300 <= response.status < 400:
+        raise Failure(UNAVAILABLE)
+    mime = response.getheader("Content-Type", "")
+    if not re.fullmatch(r'application/json(?:\s*;\s*charset=(?:utf-8|"utf-8"))?', mime, re.I):
+        raise Failure(UNAVAILABLE)
+    if response.getheader("Content-Encoding", "identity").lower() != "identity":
+        raise Failure(UNAVAILABLE)
+    length = response.getheader("Content-Length")
+    transfer = response.getheader("Transfer-Encoding")
+    if transfer is not None and (transfer.lower() != "chunked" or length is not None):
+        raise Failure(UNAVAILABLE)
+    if length is not None and (not re.fullmatch(r"[0-9]{1,10}", length) or int(length) > MAX_REPLY):
+        raise Failure(UNAVAILABLE)
+    data = bytearray(MAX_REPLY + 1)
+    count = response.readinto(data)
+    if count > MAX_REPLY or (length is not None and count != int(length)):
+        raise Failure(UNAVAILABLE)
+    record = json.loads(data[:count].decode("utf-8"), parse_float=Decimal, parse_int=Decimal,
+                        parse_constant=invalid_constant, object_pairs_hook=unique_object)
+    if not isinstance(record, dict):
+        raise Failure(UNAVAILABLE)
+    if not 200 <= response.status < 300:
+        error = record.get("error")
+        if set(record) != {"error"} or not isinstance(error, str) or not re.fullmatch("[a-z][a-z0-9_]{0,63}", error):
+            raise Failure(UNAVAILABLE)
+        if response.status == 402 or error in ("cost_declined", "declined_cost"):
+            raise Failure(DECLINED_COST)
+        if response.status in (400, 413, 415, 422):
+            raise Failure(INVALID)
+        raise Failure(UNAVAILABLE)
+    if set(record) != {"status", "text", "language", "cost"}:
+        raise Failure(UNAVAILABLE)
+    cost = record["cost"]
+    if not isinstance(cost, Decimal) or not cost.is_finite():
+        raise Failure(UNAVAILABLE)
+    if not cost.is_zero():
+        raise Failure(DECLINED_COST)
+    record["cost"] = 0
+    text, language = record["text"], record["language"]
+    if record["status"] == "no_speech" and text == "" and language is None:
+        return record
+    if (record["status"] != "ok" or not isinstance(text, str) or not text.strip()
+            or len(text) > MAX_TEXT or not isinstance(language, str) or len(language) > 63
+            or not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*", language)
+            or any(unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp") for char in text)):
+        raise Failure(UNAVAILABLE)
+    return record
+
+
+def expired(*_):
+    raise Failure(UNAVAILABLE)
+
+
+def main(args):
+    if len(args) not in (2, 3) or args[0] != "transcribe" or (len(args) == 3 and args[2] != "--json"):
+        raise Failure(INVALID)
+    signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, DEADLINE)
+    token = credential()
+    with audio_file(args[1]) as (stream, size):
+        block = read_file(stream, min(CHUNK, size))
+        content_type = media_type(block, stream)
+        with gateway() as conn:
+            upload(conn, stream, size, token, block, content_type)
+            with conn.getresponse() as response:
+                record = read_reply(response)
+    if len(args) == 3:
+        output = json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n"
+    elif record["status"] == "ok":
+        output = record["text"] + "\n"
+    else:
+        output = ""
+    pending = memoryview(output.encode("utf-8"))
+    while pending:
+        pending = pending[os.write(sys.stdout.fileno(), pending):]
+    return NO_SPEECH if record["status"] == "no_speech" else 0
+
+
+if __name__ == "__main__":
+    try:
+        result = main(sys.argv[1:])
+    except Failure as exc:
+        result = exc.code
+    except (OSError, ValueError, http.client.HTTPException, InvalidOperation, RecursionError):
+        result = UNAVAILABLE
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    if result in MESSAGES:
+        print(MESSAGES[result], file=sys.stderr)
+    sys.exit(result)
