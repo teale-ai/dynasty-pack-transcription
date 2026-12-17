@@ -21,7 +21,7 @@ import unicodedata
 from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
 
-HOST = "voice.teale.com"
+HOST = "audio.teale.com"
 PORT = 443
 ENDPOINT = "/v1/audio/transcriptions"
 CA_FILE = "/etc/ssl/certs/ca-certificates.crt"

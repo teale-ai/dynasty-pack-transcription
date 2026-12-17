@@ -24,7 +24,7 @@ The pilot service allows up to 300 seconds for upload within a 1,740-second requ
 
 ## Data flow and retention
 
-The sole destination is `https://voice.teale.com/v1/audio/transcriptions`. The client checks the host name against the system certificate bundle. It sends the original bytes, including any embedded metadata, plus authorization, format, length and zero-cost request headers. It does not add the file name, path, sender, contacts or chat history. Upload starts before the client reads the service's answer, so even a refused request can transmit the file. No redirects or automatic retries.
+The sole destination is `https://audio.teale.com/v1/audio/transcriptions`. The client checks the host name against the system certificate bundle. It sends the original bytes, including any embedded metadata, plus authorization, format, length and zero-cost request headers. It does not add the file name, path, sender, contacts or chat history. Upload starts before the client reads the service's answer, so even a refused request can transmit the file. No redirects or automatic retries.
 
 The pilot requires a **Teale-operated** speech worker, never a third-party supplier, and no retained audio or transcript after the request ends, including errors and timeouts. This is a release requirement, not a guarantee that can be verified from the client source. Check the reviewed listing for the verified service policy before use.
 
